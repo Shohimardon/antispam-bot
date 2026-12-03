@@ -2057,9 +2057,11 @@ def main() -> None:
     jq.run_repeating(cleanup_runtime_state, interval=600, first=600)
 
     logger.info("✅ TezWeb Antispam Bot ishga tushdi!")
-    app.run_polling(allowed_updates=["message", "edited_message", "callback_query"])
+    app.run_polling(
+        allowed_updates=["message", "edited_message", "callback_query"],
+        drop_pending_updates=False,
+    )
 
 
 if __name__ == "__main__":
     main()
-
