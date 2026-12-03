@@ -83,6 +83,7 @@ except OSError as exc:
 # uni WARNING ga ko'taramiz, shunda token logga umuman tushmaydi.
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
+logging.getLogger("apscheduler").setLevel(logging.WARNING)
 
 
 class _RedactToken(logging.Filter):
@@ -837,8 +838,11 @@ async def delete_and_kick(update: Update, context: ContextTypes.DEFAULT_TYPE, re
             except Exception:
                 logger.warning("Admin signalini yuborib bo'lmadi: admin=%s", admin_id)
 
-    logger.info("Kicked: @%s (id=%s) | %s | %s%s",
-                user.username, uid, chat.title, reason, " [HARD-BAN/ЧС]" if hard_ban else "")
+    logger.info(
+        "Модерация | %s | чат=%s сообщение=%s пользователь=%s канал=%s | %s",
+        "бан" if hard_ban else "исключение", chat.id, msg.message_id if msg else None,
+        uid, msg.sender_chat.id if msg and msg.sender_chat else None, reason,
+    )
     return True
 
 
@@ -882,7 +886,11 @@ async def warn_first_or_kick(update: Update, context: ContextTypes.DEFAULT_TYPE,
         f"Bu birinchi ogohlantirish. Takrorlansa guruhdan chiqarilasiz!"
     )
     await send_rotating_action_notice(context, chat.id, body)
-    logger.info("Warned: @%s (id=%s) | %s | %s", user.username, user.id, chat.title, reason)
+    sender_chat = msg.sender_chat
+    logger.info(
+        "Модерация | предупреждение | чат=%s сообщение=%s пользователь=%s канал=%s | %s",
+        chat.id, msg.message_id, user.id, sender_chat.id if sender_chat else None, reason,
+    )
     return True
 
 
@@ -923,6 +931,10 @@ async def warn_sender_chat_or_ban(update: Update, context: ContextTypes.DEFAULT_
         f"⚠️ Takrorlansa kanal ushbu guruhda bloklanadi!"
     )
     await send_rotating_action_notice(context, chat.id, body)
+    logger.info(
+        "Модерация | предупреждение каналу | чат=%s сообщение=%s канал=%s | %s",
+        chat.id, msg.message_id, sender_chat.id, reason,
+    )
     return True
 
 # ──────────────────────────────────────────────
@@ -1442,6 +1454,7 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ──────────────────────────────────────────────
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    logger.info("Команда | /start | чат=%s пользователь=%s", update.effective_chat.id, update.effective_user.id)
     bot_username = context.bot.username
 
     if update.effective_chat.type in ("group", "supergroup"):
@@ -1561,7 +1574,12 @@ async def cmd_info(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_settings(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.type != "private" or not is_super_admin(update.effective_user.id):
+    allowed = update.effective_chat.type == "private" and is_super_admin(update.effective_user.id)
+    logger.info(
+        "Команда | /settings | пользователь=%s доступ=%s",
+        update.effective_user.id, "разрешён" if allowed else "отклонён",
+    )
+    if not allowed:
         return
     s = SETTINGS
     on  = "✅"
@@ -1861,15 +1879,17 @@ async def send_daily_report(bot):
         f"😤 Siz ham charchadingizmi uyatsiz spamlardan?\n"
         f"Unda sizga faqat *TezWeb Antispam* yordam bera oladi!\n"
         f"Guruhingizga qo'shing va admin qilib qo'ying 👇\n\n"
-        f"tezweb.uz | @tezweb_uz"
+        f"tezweb.uz | {md('@tezweb_uz')}"
     )
 
     # Adminga yuborish
     for admin_id in ADMIN_IDS:
         try:
             await bot.send_message(chat_id=admin_id, text=text, parse_mode="Markdown")
-        except Exception:
-            logger.warning("Kunlik hisobot adminga yuborilmadi: %s", admin_id)
+        except Exception as error:
+            logger.warning("Отчёт | ежедневный | админ=%s | %s: %s", admin_id, type(error).__name__, error)
+        else:
+            logger.info("Отчёт | ежедневный отправлен | админ=%s", admin_id)
 
     # Barcha guruhlarga yuborish; yangi reklama/natija chiqquncha qoladi.
     bot_username = (await bot.get_me()).username
@@ -1901,13 +1921,15 @@ async def send_weekly_report(bot):
         f"🦠 Bu hafta: *{stats.get('week', 0)}* ta spam\n"
         f"📈 Jami: *{stats.get('total', 0)}* ta\n\n"
         f"🏆 *Top guruhlar:*\n{top_text}\n"
-        f"tezweb.uz | @tezweb_uz"
+        f"tezweb.uz | {md('@tezweb_uz')}"
     )
     for admin_id in ADMIN_IDS:
         try:
             await bot.send_message(chat_id=admin_id, text=text, parse_mode="Markdown")
-        except Exception:
-            logger.warning("Haftalik hisobot adminga yuborilmadi: %s", admin_id)
+        except Exception as error:
+            logger.warning("Отчёт | еженедельный | админ=%s | %s: %s", admin_id, type(error).__name__, error)
+        else:
+            logger.info("Отчёт | еженедельный отправлен | админ=%s", admin_id)
 
 
 async def cleanup_runtime_state(context: ContextTypes.DEFAULT_TYPE):
@@ -1981,10 +2003,16 @@ async def job_send_weekly_report(context: ContextTypes.DEFAULT_TYPE):
 
 async def handle_error(update: object, context: ContextTypes.DEFAULT_TYPE):
     error = context.error
-    logger.error(
-        "Telegram update xatosi: update=%r", update,
-        exc_info=(type(error), error, error.__traceback__) if error else None,
-    )
+    if isinstance(update, Update):
+        chat = update.effective_chat
+        message = update.effective_message
+        logger.error(
+            "Telegram | обновление=%s чат=%s сообщение=%s | %s: %s",
+            update.update_id, chat.id if chat else None,
+            message.message_id if message else None, type(error).__name__, error,
+        )
+    else:
+        logger.error("Telegram | ошибка вне обновления | %s: %s", type(error).__name__, error)
 
 
 # ──────────────────────────────────────────────
@@ -2065,3 +2093,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
