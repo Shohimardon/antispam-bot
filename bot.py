@@ -1301,7 +1301,7 @@ async def _should_skip(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bo
     if msg is None:
         return True
     if msg.sender_chat:
-        return msg.sender_chat.id == chat.id
+        return True
     user = update.effective_user
     if not user:
         return False
@@ -1350,9 +1350,9 @@ async def moderate_hard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> b
     msg = update.effective_message
     if not chat or chat.type == "private" or not msg:
         return False
-    if msg.sender_chat and msg.sender_chat.id == chat.id:
+    if msg.sender_chat:
         return False
-    user = None if msg.sender_chat else update.effective_user
+    user = update.effective_user
     if user and user.id == 777000:
         return False
 
@@ -1499,9 +1499,6 @@ async def handle_command_text(update: Update, context: ContextTypes.DEFAULT_TYPE
             raise ApplicationHandlerStop
         return
     if update.effective_message.sender_chat:
-        if not await _should_skip(update, context):
-            if not await moderate_hard(update, context):
-                await moderate(update, context)
         raise ApplicationHandlerStop
     handled = await moderate_hard(update, context)
     if not handled and not await _should_skip(update, context):
