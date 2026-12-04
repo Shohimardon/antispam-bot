@@ -25,7 +25,7 @@ import threading
 import time
 import unicodedata
 import zipfile
-from collections import defaultdict
+from collections import OrderedDict, defaultdict, deque
 from pathlib import Path
 
 from telegram import (
@@ -44,6 +44,7 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
+from telegram.error import BadRequest
 from telegram.helpers import escape_markdown
 
 # ──────────────────────────────────────────────
@@ -293,7 +294,7 @@ def save_keywords(kw: set):
 
 def load_settings() -> dict:
     defaults = {
-        "block_links": True, "block_photos": True,
+        "block_links": True, "block_photos": True, "photo_kick": False,
         "block_videos": True, "block_files": True, "antiflood": True,
         "captcha": False, "slowmode": False,
         "block_arabic": True, "slowmode_seconds": 60,
@@ -477,6 +478,37 @@ def command_allowed(update: Update, command: str, interval: int = 15) -> bool:
     command_throttle[key] = now
     return True
 
+private_command_times = OrderedDict()
+private_command_budget = deque()
+archive_budget = deque()
+group_message_windows = OrderedDict()
+moderation_admin_cache = OrderedDict()
+
+
+def take_budget(timestamps: deque, limit: int, seconds: int) -> bool:
+    now = time.monotonic()
+    while timestamps and now - timestamps[0] >= seconds:
+        timestamps.popleft()
+    if len(timestamps) >= limit:
+        return False
+    timestamps.append(now)
+    return True
+
+
+def private_command_allowed(user_id: int) -> bool:
+    now = time.monotonic()
+    last = private_command_times.get(user_id)
+    if last is not None and now - last < 5:
+        return False
+    if not take_budget(private_command_budget, 30, 10):
+        return False
+    private_command_times[user_id] = now
+    private_command_times.move_to_end(user_id)
+    if len(private_command_times) > 2048:
+        private_command_times.popitem(last=False)
+    return True
+
+
 async def is_admin_in_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     user_id = update.effective_user.id
     chat_id = update.effective_chat.id
@@ -587,9 +619,12 @@ async def is_apk_file(msg, context: ContextTypes.DEFAULT_TYPE) -> bool:
     # Katta/oddiy fayllar baribir block_files orqali o'chadi; download-DoS qilmaymiz.
     if not candidate or file_size <= 0 or file_size > 8 * 1024 * 1024:
         return False
+    if not take_budget(archive_budget, 6, 30):
+        return False
     try:
-        telegram_file = await context.bot.get_file(doc.file_id)
-        payload = await telegram_file.download_as_bytearray()
+        async with asyncio.timeout(5):
+            telegram_file = await context.bot.get_file(doc.file_id)
+            payload = await telegram_file.download_as_bytearray()
         if not bytes(payload[:4]).startswith(b"PK"):
             return False
         with zipfile.ZipFile(io.BytesIO(payload)) as archive:
@@ -598,7 +633,7 @@ async def is_apk_file(msg, context: ContextTypes.DEFAULT_TYPE) -> bool:
             name == "classes.dex" or re.fullmatch(r"classes\d+\.dex", name)
             for name in names
         )
-    except (zipfile.BadZipFile, RuntimeError, OSError, ValueError):
+    except (zipfile.BadZipFile, RuntimeError, OSError, ValueError, TimeoutError):
         return False
     except Exception:
         logger.exception("APK ichki tekshiruvi bajarilmadi")
@@ -847,18 +882,22 @@ async def delete_and_kick(update: Update, context: ContextTypes.DEFAULT_TYPE, re
 
 
 async def warn_first_or_kick(update: Update, context: ContextTypes.DEFAULT_TYPE,
-                             reason: str, warning_body=None) -> bool:
+                             reason: str, warning_body=None, *, kick_on_repeat: bool = True) -> bool:
     """Birinchi link/video/fayl — ogohlantirish; takrorlansa oddiy kik."""
     chat = update.effective_chat
     user = update.effective_user
     msg = update.effective_message
-    if not chat or not user or not msg:
+    if not chat or not msg:
+        return False
+    if msg.sender_chat:
+        return await warn_sender_chat_or_ban(update, context, reason, ban_on_repeat=kick_on_repeat)
+    if not user:
         return False
 
     warning_key = f"{chat.id}:{user.id}"
     now = time.time()
     warned_at = WARNED_USERS.get(warning_key)
-    if warned_at and now - warned_at < WARN_TTL_SECONDS:
+    if kick_on_repeat and warned_at and now - warned_at < WARN_TTL_SECONDS:
         await delete_and_kick(update, context, reason)
         return True
 
@@ -868,15 +907,22 @@ async def warn_first_or_kick(update: Update, context: ContextTypes.DEFAULT_TYPE,
 
     try:
         await msg.delete()
+    except BadRequest as error:
+        if "message to delete not found" in str(error).lower():
+            logger.debug("Модерация | сообщение уже недоступно | чат=%s сообщение=%s", chat.id, msg.message_id)
+        else:
+            logger.warning("Модерация | удаление не выполнено | чат=%s сообщение=%s | %s", chat.id, msg.message_id, error)
+        return True
     except Exception:
         logger.exception("Birinchi qoidabuzarlik xabarini o'chirib bo'lmadi: chat=%s user=%s", chat.id, user.id)
         return True
 
-    WARNED_USERS[warning_key] = now
-    if len(WARNED_USERS) > MAX_WARNED_USERS:
-        for old_key, _ in sorted(WARNED_USERS.items(), key=lambda item: item[1])[:5_000]:
-            WARNED_USERS.pop(old_key, None)
-    save_warned_users(WARNED_USERS)
+    if kick_on_repeat:
+        WARNED_USERS[warning_key] = now
+        if len(WARNED_USERS) > MAX_WARNED_USERS:
+            for old_key, _ in sorted(WARNED_USERS.items(), key=lambda item: item[1])[:5_000]:
+                WARNED_USERS.pop(old_key, None)
+        save_warned_users(WARNED_USERS)
 
     display_name = md(user.first_name or "user")
     body = warning_body or (
@@ -895,7 +941,7 @@ async def warn_first_or_kick(update: Update, context: ContextTypes.DEFAULT_TYPE,
 
 
 async def warn_sender_chat_or_ban(update: Update, context: ContextTypes.DEFAULT_TYPE,
-                                  reason: str) -> bool:
+                                  reason: str, *, ban_on_repeat: bool = True) -> bool:
     """Tashqi kanal nomidan spam: birinchi marta warning, takrorida sender-chat ban."""
     chat = update.effective_chat
     msg = update.effective_message
@@ -912,7 +958,7 @@ async def warn_sender_chat_or_ban(update: Update, context: ContextTypes.DEFAULT_
     warning_key = f"{chat.id}:sender:{sender_chat.id}"
     now = time.time()
     warned_at = WARNED_USERS.get(warning_key)
-    if warned_at and now - warned_at < WARN_TTL_SECONDS:
+    if ban_on_repeat and warned_at and now - warned_at < WARN_TTL_SECONDS:
         try:
             await context.bot.ban_chat_sender_chat(chat.id, sender_chat.id)
             logger.warning("Sender-chat banned: chat=%s sender=%s reason=%s", chat.id, sender_chat.id, reason)
@@ -920,16 +966,15 @@ async def warn_sender_chat_or_ban(update: Update, context: ContextTypes.DEFAULT_
             logger.exception("Sender-chat ban bajarilmadi: chat=%s sender=%s", chat.id, sender_chat.id)
         return True
 
-    WARNED_USERS[warning_key] = now
-    if len(WARNED_USERS) > MAX_WARNED_USERS:
-        for old_key, _ in sorted(WARNED_USERS.items(), key=lambda item: item[1])[:5_000]:
-            WARNED_USERS.pop(old_key, None)
-    save_warned_users(WARNED_USERS)
-    body = (
-        f"🙁 *{md(sender_chat.title or 'Kanal')}, reklama tarqatmang!*\n\n"
-        f"Bu yer reklama tarqatadigan joy emas.\n"
-        f"⚠️ Takrorlansa kanal ushbu guruhda bloklanadi!"
-    )
+    if ban_on_repeat:
+        WARNED_USERS[warning_key] = now
+        if len(WARNED_USERS) > MAX_WARNED_USERS:
+            for old_key, _ in sorted(WARNED_USERS.items(), key=lambda item: item[1])[:5_000]:
+                WARNED_USERS.pop(old_key, None)
+        save_warned_users(WARNED_USERS)
+    body = f"⚠️ *{md(sender_chat.title or 'Kanal')}*: {md(reason)}."
+    if ban_on_repeat:
+        body += "\n⚠️ Takrorlansa kanal ushbu guruhda bloklanadi!"
     await send_rotating_action_notice(context, chat.id, body)
     logger.info(
         "Модерация | предупреждение каналу | чат=%s сообщение=%s канал=%s | %s",
@@ -952,7 +997,7 @@ def check_flood(chat_id: int, user_id: int) -> bool:
     msgs = users[user_id]
     msgs = [t for t in msgs if now - t < seconds]
     msgs.append(now)
-    users[user_id] = msgs
+    users[user_id] = msgs[-limit:]
     return len(msgs) >= limit
 
 def check_slowmode(chat_id: int, user_id: int) -> bool:
@@ -1051,7 +1096,10 @@ async def handle_new_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if SETTINGS.get("captcha"):
             # Avval mute qilamiz — kapcha haqiqatdan ishlashi uchun
             try:
-                await context.bot.restrict_chat_member(chat_id, member.id, permissions=MUTED_PERMS)
+                await context.bot.restrict_chat_member(
+                    chat_id, member.id, permissions=MUTED_PERMS,
+                    until_date=dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=90),
+                )
             except Exception:
                 logger.warning("Mute qilolmadim (admin huquqi yo'qmi?): %s", member.id)
             await send_captcha(update, context, member.id, chat_id, name)
@@ -1061,7 +1109,7 @@ async def handle_new_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"Bu *TezWeb.uz* rasmiy muhokama guruhimiz.\n\n"
                 f"❓ Savol berish uchun xabar oxiriga *?* qo'ying\n"
                 f"yoki botning xabariga reply qiling.\n\n"
-                f"📢 Kanal: @tezweb_uz\n"
+                f"📢 Kanal: {md('@tezweb_uz')}\n"
                 f"🌐 tezweb.uz | 📩 @Shohdollar22"
             )
             await context.bot.send_message(chat_id, text, parse_mode="Markdown")
@@ -1116,16 +1164,21 @@ async def unlock_chat(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> bool:
         return False
 
 
-async def trigger_raid_lock(context: ContextTypes.DEFAULT_TYPE, chat_id: int, joined: int):
+async def trigger_raid_lock(
+    context: ContextTypes.DEFAULT_TYPE, chat_id: int, activity: int, *, message_raid: bool = False,
+):
     """Reyd aniqlandi → avto-muzlatish + adminlarga signal + avto-ochish."""
     if not await bot_can_moderate(context, chat_id):
         await send_recruit_message(context, chat_id)   # admin huquqi yo'q — chaqiramiz
         return
-    mins = SETTINGS.get("raid_autounlock_min", 10)
+    mins = 2 if message_raid else SETTINGS.get("raid_autounlock_min", 10)
     generation = await lock_chat(context, chat_id, mins * 60 if mins else 0)
     if not generation:
         return
-    logger.warning("ANTIREYD: chat %s muzlatildi (%s a'zo oqimi)", chat_id, joined)
+    reason = "xabar oqimi" if message_raid else "yangi a'zolar oqimi"
+    logger.warning("Антирейд | чат=%s количество=%s причина=%s", chat_id, activity, reason)
+    if mins:
+        _spawn(auto_unlock_chat(context, chat_id, generation, mins * 60))
     try:
         title = (await context.bot.get_chat(chat_id)).title or str(chat_id)
     except Exception:
@@ -1145,15 +1198,12 @@ async def trigger_raid_lock(context: ContextTypes.DEFAULT_TYPE, chat_id: int, jo
         try:
             await context.bot.send_message(
                 admin_id,
-                f"⚠️ *REYD!* «{md(str(title))}» guruhiga {joined}+ a'zo qisqa vaqtda kirdi.\n"
+                f"⚠️ *REYD!* «{md(str(title))}» — {reason} ({activity}).\n"
                 f"Guruh *muzlatildi*. {mins} daqiqadan keyin avto-ochiladi (yoki /unlock).",
                 parse_mode="Markdown",
             )
         except Exception:
             logger.warning("Reyd signalini adminga yuborib bo'lmadi: %s", admin_id)
-    # Avto-ochish
-    if mins and mins > 0:
-        _spawn(auto_unlock_chat(context, chat_id, generation, mins * 60))
 
 
 async def auto_unlock_chat(context, chat_id: int, generation: str, delay: float):
@@ -1250,25 +1300,60 @@ async def _should_skip(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bo
     msg = update.effective_message
     if msg is None:
         return True
-    # Guruhning o'z nomidan yozgan anonim adminni o'tkazamiz. Tashqi kanal
-    # nomidan kelgan xabar esa quyidagi moderatsiya pipeline'ida tekshiriladi.
-    if msg.sender_chat and msg.sender_chat.id == chat.id:
-        return True
+    if msg.sender_chat:
+        return msg.sender_chat.id == chat.id
     user = update.effective_user
     if not user:
         return False
-    if user.id in WHITELIST:
+    if user.id in WHITELIST or user.id == 777000:
         return True
-    if await is_admin_in_chat(update, context):
+    key = (chat.id, user.id)
+    now = time.monotonic()
+    cached = moderation_admin_cache.get(key)
+    if cached is not None and now < cached[0]:
+        return cached[1]
+    try:
+        member = await context.bot.get_chat_member(chat.id, user.id)
+    except Exception as error:
+        logger.warning("Проверка прав | чат=%s пользователь=%s | %s", chat.id, user.id, error)
         return True
-    return False
+    is_admin = member.status in (ChatMember.ADMINISTRATOR, ChatMember.OWNER)
+    moderation_admin_cache[key] = (now + 15, is_admin)
+    moderation_admin_cache.move_to_end(key)
+    if len(moderation_admin_cache) > 8192:
+        moderation_admin_cache.popitem(last=False)
+    return is_admin
+
+
+async def check_group_burst(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat = update.effective_chat
+    msg = update.effective_message
+    sender = msg.sender_chat or update.effective_user
+    if not SETTINGS.get("antiraid") or not sender or chat.id in locked_chats:
+        return
+    now = time.monotonic()
+    window = group_message_windows.setdefault(chat.id, deque(maxlen=80))
+    group_message_windows.move_to_end(chat.id)
+    if len(group_message_windows) > 2048:
+        group_message_windows.popitem(last=False)
+    while window and now - window[0][0] >= 10:
+        window.popleft()
+    window.append((now, sender.id))
+    if len(window) == 80 and len({sender_id for _, sender_id in window}) >= 12:
+        window.clear()
+        await trigger_raid_lock(context, chat.id, 80, message_raid=True)
+
 
 async def moderate_hard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     """ЧС, bot-farm va APK tekshiruvi hech qanday soft-exceptiondan o'tmaydi."""
     chat = update.effective_chat
     msg = update.effective_message
-    user = update.effective_user
     if not chat or chat.type == "private" or not msg:
+        return False
+    if msg.sender_chat and msg.sender_chat.id == chat.id:
+        return False
+    user = None if msg.sender_chat else update.effective_user
+    if user and user.id == 777000:
         return False
 
     content = msg.text or msg.caption or ""
@@ -1319,7 +1404,8 @@ async def moderate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
         return False
     content = msg.text or msg.caption or ""
     chat_id = update.effective_chat.id
-    user    = update.effective_user
+    user = None if msg.sender_chat else update.effective_user
+    await check_group_burst(update, context)
 
     # Tashqi kanal nomidan kelgan postda from_user bo'lmaydi: kanalni kik qilib
     # bo'lmaydi, lekin havolali/taqiqlangan xabarning o'zini darhol o'chiramiz.
@@ -1407,6 +1493,16 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def handle_command_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Komanda ko'rinishidagi spamni CommandHandler'lardan OLDIN tekshiradi."""
+    if update.effective_chat.type == "private":
+        user_id = update.effective_user.id
+        if not is_super_admin(user_id) and not private_command_allowed(user_id):
+            raise ApplicationHandlerStop
+        return
+    if update.effective_message.sender_chat:
+        if not await _should_skip(update, context):
+            if not await moderate_hard(update, context):
+                await moderate(update, context)
+        raise ApplicationHandlerStop
     handled = await moderate_hard(update, context)
     if not handled and not await _should_skip(update, context):
         handled = await moderate(update, context)
@@ -1420,13 +1516,27 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     msg = update.effective_message
 
+    blocked_photo = bool(msg.photo and SETTINGS.get("block_photos"))
+    if blocked_photo and SETTINGS.get("photo_kick") and update.effective_user and not msg.sender_chat:
+        await delete_and_kick(update, context, "Guruhda rasm yuborish taqiqlangan")
+        return
+
     # Caption ichidagi arab/xitoy yozuvi, link va taqiqlangan so'zlar avval tekshiriladi.
     if await moderate(update, context):
         return
 
     # Tur bo'yicha qattiq bloklash
-    if msg.photo and SETTINGS.get("block_photos"):
-        await delete_and_kick(update, context, "Guruhda rasm yuborish taqiqlangan")
+    if blocked_photo:
+        name = md(update.effective_user.first_name or "user") if update.effective_user else "Kanal"
+        if not await warn_first_or_kick(
+            update, context, "Guruhda rasm yuborish taqiqlangan",
+            warning_body=f"⚠️ *{name}, ogohlantirish!* Guruhda rasm yuborish taqiqlangan.",
+            kick_on_repeat=False,
+        ):
+            try:
+                await msg.delete()
+            except Exception:
+                logger.exception("Rasmni o'chirib bo'lmadi: chat=%s", update.effective_chat.id)
         return
     if (msg.video or msg.video_note or msg.animation) and SETTINGS.get("block_videos"):
         if not await warn_first_or_kick(
@@ -1490,6 +1600,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "`/settings` — hozirgi sozlamalar\n"
             "`/toggle links` — havolalar\n"
             "`/toggle photos` — rasmlar\n"
+            "`/toggle photo_kick` — rasm uchun darhol kik\n"
             "`/toggle videos` — videolar\n"
             "`/toggle files` — fayllar\n"
             "`/toggle antiflood` — antiflood\n"
@@ -1588,6 +1699,7 @@ async def cmd_settings(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"⚙️ *Hozirgi sozlamalar:*\n\n"
         f"{on if s['block_links']  else off} Havolalar bloklash\n"
         f"{on if s['block_photos'] else off} Rasmlar bloklash\n"
+        f"{on if s['photo_kick'] else off} Rasm uchun darhol kik (rasm bloki yoqilganida)\n"
         f"{on if s['block_videos'] else off} Videolar bloklash\n"
         f"{on if s.get('block_files', True) else off} Fayllar bloklash\n"
         f"{on if s.get('antiflood', True) else off} Antiflood\n"
@@ -1596,7 +1708,7 @@ async def cmd_settings(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"{on if s.get('block_arabic', False) else off} Arab/xitoy bloklash\n"
         f"{on if s.get('antiraid', True) else off} Antireyd (reyd paytida avto-muzlatish)\n"
         f"🔴 Bot-reklama, APK yoki arab/xitoy yozuvi → avto qora ro'yxat ({len(BLACKLIST)} ta ЧС)\n\n"
-        f"*O'zgartirish:* `/toggle links/photos/videos/files/antiflood/captcha/slowmode/arabic/antiraid`\n"
+        f"*O'zgartirish:* `/toggle links/photos/photo_kick/videos/files/antiflood/captcha/slowmode/arabic/antiraid`\n"
         f"🔒 Qo'lda: guruhda `/lock` (muzlatish) va `/unlock` (ochish)\n"
         f"⛔️ Qora ro'yxat: `/blacklist list` · `/blacklist remove ID`"
     )
@@ -1607,11 +1719,11 @@ async def cmd_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type != "private" or not is_super_admin(update.effective_user.id):
         return
     if not context.args:
-        await update.message.reply_text("Ishlatish: /toggle links|photos|videos|files|antiflood|captcha|slowmode|arabic|antiraid")
+        await update.message.reply_text("Ishlatish: /toggle links|photos|photo_kick|videos|files|antiflood|captcha|slowmode|arabic|antiraid")
         return
 
     key_map = {
-        "links": "block_links", "photos": "block_photos",
+        "links": "block_links", "photos": "block_photos", "photo_kick": "photo_kick",
         "videos": "block_videos", "files": "block_files", "antiflood": "antiflood",
         "captcha": "captcha", "slowmode": "slowmode",
         "arabic": "block_arabic", "antiraid": "antiraid",
@@ -1625,7 +1737,7 @@ async def cmd_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE):
     SETTINGS[key] = not SETTINGS.get(key, True)
     save_settings(SETTINGS)
     status = "✅ Yoqildi" if SETTINGS[key] else "❌ O'chirildi"
-    await update.message.reply_text(f"{status}: *{arg}*", parse_mode="Markdown")
+    await update.message.reply_text(f"{status}: *{md(arg)}*", parse_mode="Markdown")
 
 
 async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
