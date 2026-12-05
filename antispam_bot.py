@@ -44,7 +44,7 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
-from telegram.error import BadRequest
+from telegram.error import BadRequest, TimedOut
 from telegram.helpers import escape_markdown
 
 # ──────────────────────────────────────────────
@@ -1560,6 +1560,19 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # Komandalar
 # ──────────────────────────────────────────────
 
+async def reply_private_start(message, text, keyboard):
+    try:
+        sent = await message.reply_text(
+            text, parse_mode="Markdown", reply_markup=keyboard, read_timeout=10,
+        )
+    except TimedOut:
+        logger.warning("Команда | /start | чат=%s | Telegram не ответил, повторяем один раз", message.chat_id)
+        sent = await message.reply_text(
+            text, parse_mode="Markdown", reply_markup=keyboard, read_timeout=10,
+        )
+    logger.info("Команда | /start | ответ отправлен | чат=%s сообщение=%s", message.chat_id, sent.message_id)
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     logger.info("Команда | /start | чат=%s пользователь=%s", update.effective_chat.id, update.effective_user.id)
     bot_username = context.bot.username
@@ -1635,7 +1648,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         [InlineKeyboardButton("📢 @tezweb_uz", url="https://t.me/tezweb_uz")],
         [InlineKeyboardButton("💬 @Shohdollar22", url="https://t.me/Shohdollar22")],
     ])
-    await update.message.reply_text(text, parse_mode="Markdown", reply_markup=keyboard)
+    await reply_private_start(update.message, text, keyboard)
 
 
 async def cmd_info(update: Update, context: ContextTypes.DEFAULT_TYPE):
