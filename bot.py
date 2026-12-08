@@ -518,14 +518,22 @@ async def is_admin_in_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     except Exception:
         return False
 
+KEYWORD_APOSTROPHES = str.maketrans("‘’ʻʼ`´", "'" * 6)
+
+
+def normalize_keyword(text: str) -> str:
+    return " ".join(clean_text(text).translate(KEYWORD_APOSTROPHES).casefold().split())
+
+
 def contains_keyword(text: str) -> bool:
     if not KEYWORDS:
         return False
-    t = clean_text(text)
-    for kw in KEYWORDS:
-        if clean_text(kw) in t:
-            return True
-    return False
+    normalized = normalize_keyword(text)
+    return any(
+        keyword and keyword in normalized
+        for keyword in map(normalize_keyword, KEYWORDS)
+    )
+
 
 def message_has_link(msg, content: str = "") -> bool:
     """Oddiy, yashirilgan va tugmadagi Telegram havolalarini aniqlash."""
@@ -554,7 +562,7 @@ def message_has_url_button(msg) -> bool:
     reply_markup = getattr(msg, "reply_markup", None)
     for row in getattr(reply_markup, "inline_keyboard", None) or []:
         for button in row:
-            if getattr(button, "url", None):
+            if button.url or button.login_url or button.web_app:
                 return True
     return False
 
@@ -1484,6 +1492,18 @@ async def moderate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
 
     return False
 
+async def handle_bot_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.effective_message
+    user = update.effective_user
+    if not message or not user or message.sender_chat or user.id == context.bot.id:
+        return
+    if not (message.via_bot or user.is_bot):
+        return
+    if not await _should_skip(update, context):
+        await delete_and_kick(update, context, "Xabar boshqa bot orqali yuborildi")
+    raise ApplicationHandlerStop
+
+
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if await moderate_hard(update, context):
         return
@@ -1779,7 +1799,10 @@ async def cmd_addword(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
         await update.message.reply_text("Ishlatish: /addword so'z")
         return
-    word = " ".join(context.args).lower().strip()
+    word = normalize_keyword(" ".join(context.args))
+    if not word or len(word) > 256:
+        await update.message.reply_text("So’z yoki ibora 1–256 belgidan iborat bo’lishi kerak.")
+        return
     KEYWORDS.add(word)
     save_keywords(KEYWORDS)
     await update.message.reply_text(f'✅ Qoshildi: "{word}"\nEndi bu soz bilan yangi xabarlar avtomatik ochiriladi.')
@@ -1791,8 +1814,8 @@ async def cmd_delword(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
         await update.message.reply_text("Ishlatish: /delword so'z")
         return
-    word = " ".join(context.args).lower().strip()
-    KEYWORDS.discard(word)
+    word = normalize_keyword(" ".join(context.args))
+    KEYWORDS.difference_update({saved for saved in KEYWORDS if normalize_keyword(saved) == word})
     save_keywords(KEYWORDS)
     await update.message.reply_text(f'Ochirildi: "{word}"')
 
@@ -2154,6 +2177,8 @@ def main() -> None:
         .build()
     )
     app.add_error_handler(handle_error)
+    app.add_handler(MessageHandler(filters.ChatType.GROUPS, handle_bot_message), group=-2)
+
 
     # Komanda matnini oddiy CommandHandler'lardan avval antispamdan o'tkazamiz.
     app.add_handler(MessageHandler(filters.COMMAND, handle_command_text), group=-1)
