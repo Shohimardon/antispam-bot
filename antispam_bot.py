@@ -349,8 +349,8 @@ def save_whitelist(w: set):
 def load_blacklist() -> set:
     return _load_int_set(BLACKLIST_FILE)
 
-def save_blacklist(b: set):
-    save_json(BLACKLIST_FILE, list(b))
+def save_blacklist(b: set) -> bool:
+    return save_json(BLACKLIST_FILE, list(b))
 
 def _load_int_set(path) -> set:
     saved = load_json(path, [])
@@ -1874,6 +1874,34 @@ async def cmd_whitelist(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"Ochirildi: {uid}")
 
 
+async def cmd_bl(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.message
+    admin = update.effective_user
+    if not message or message.sender_chat or not admin or not is_super_admin(admin.id):
+        return
+
+    reply = message.reply_to_message
+    if context.args or not reply:
+        await message.reply_text("Foydalanuvchining xabariga /bl bilan javob bering.")
+        return
+    target = reply.from_user
+    if reply.sender_chat or not target or target.id == context.bot.id or is_super_admin(target.id):
+        await message.reply_text("Bu yuboruvchini qora ro’yxatga qo’shib bo’lmaydi.")
+        return
+
+    uid = target.id
+    if uid in BLACKLIST:
+        await message.reply_text(f"⛔️ {uid} allaqachon qora ro’yxatda.")
+        return
+
+    if not save_blacklist(BLACKLIST | {uid}):
+        await message.reply_text("Qora ro’yxat saqlanmadi. Qayta urinib ko’ring.")
+        return
+    BLACKLIST.add(uid)
+    logger.info("ЧС | добавление через /bl | чат=%s админ=%s пользователь=%s", message.chat_id, admin.id, uid)
+    await message.reply_text(f"⛔️ {uid} umumiy qora ro’yxatga qo’shildi.")
+
+
 async def cmd_blacklist(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Qora ro'yxatni boshqarish: ko'rish / qo'lda qo'shish / chiqarish (xato bo'lsa)."""
     if update.effective_chat.type != "private" or not is_super_admin(update.effective_user.id):
@@ -2195,6 +2223,7 @@ def main() -> None:
     app.add_handler(CommandHandler("clearwords", cmd_clearwords))
     app.add_handler(CommandHandler("whitelist",  cmd_whitelist))
     app.add_handler(CommandHandler("blacklist",  cmd_blacklist))
+    app.add_handler(CommandHandler("bl", cmd_bl, filters=filters.ChatType.GROUPS & filters.UpdateType.MESSAGE))
     app.add_handler(CommandHandler("addgroup",   cmd_addgroup))
     app.add_handler(CommandHandler("removegroup",cmd_removegroup))
     app.add_handler(CommandHandler("listgroups", cmd_listgroups))
