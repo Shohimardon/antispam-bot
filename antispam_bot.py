@@ -44,7 +44,7 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
-from telegram.error import BadRequest, TimedOut
+from telegram.error import BadRequest, TelegramError, TimedOut
 from telegram.helpers import escape_markdown
 
 # ──────────────────────────────────────────────
@@ -1890,16 +1890,30 @@ async def cmd_bl(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     uid = target.id
-    if uid in BLACKLIST:
-        await message.reply_text(f"⛔️ {uid} allaqachon qora ro’yxatda.")
+    if uid not in BLACKLIST:
+        if not save_blacklist(BLACKLIST | {uid}):
+            await message.reply_text("Qora ro’yxat saqlanmadi. Qayta urinib ko’ring.")
+            return
+        BLACKLIST.add(uid)
+        logger.info("ЧС | добавление через /bl | чат=%s админ=%s пользователь=%s", message.chat_id, admin.id, uid)
+
+    try:
+        await context.bot.ban_chat_member(message.chat_id, uid)
+    except TelegramError as error:
+        logger.warning("ЧС | бан не подтверждён | чат=%s пользователь=%s | %s", message.chat_id, uid, error)
+        await message.reply_text(f"⛔️ {uid} qora ro’yxatda. Guruhda ban tasdiqlanmadi: {error}")
         return
 
-    if not save_blacklist(BLACKLIST | {uid}):
-        await message.reply_text("Qora ro’yxat saqlanmadi. Qayta urinib ko’ring.")
-        return
-    BLACKLIST.add(uid)
-    logger.info("ЧС | добавление через /bl | чат=%s админ=%s пользователь=%s", message.chat_id, admin.id, uid)
-    await message.reply_text(f"⛔️ {uid} umumiy qora ro’yxatga qo’shildi.")
+    result = f"⛔️ {uid} qora ro’yxatda va guruhda bloklandi."
+    try:
+        await reply.delete()
+    except TelegramError as error:
+        if "message to delete not found" not in str(error).lower():
+            logger.warning("ЧС | удаление не подтверждено | чат=%s сообщение=%s | %s",
+                           message.chat_id, reply.message_id, error)
+            result += f" Xabarni o’chirish tasdiqlanmadi: {error}"
+    logger.info("ЧС | бан выполнен | чат=%s админ=%s пользователь=%s", message.chat_id, admin.id, uid)
+    await message.reply_text(result)
 
 
 async def cmd_blacklist(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2269,3 +2283,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
