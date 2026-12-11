@@ -780,6 +780,28 @@ async def send_rotating_action_notice(context: ContextTypes.DEFAULT_TYPE,
         await replace_last_group_notice(context.bot, chat_id, notice.message_id)
 
 
+async def delete_violation_message(message, reason: str) -> bool:
+    for attempt in range(2):
+        try:
+            if await message.delete():
+                logger.info("Модерация | сообщение удалено | чат=%s сообщение=%s | %s",
+                            message.chat_id, message.message_id, reason)
+                return True
+            logger.warning("Модерация | Telegram не подтвердил удаление | чат=%s сообщение=%s",
+                           message.chat_id, message.message_id)
+            return False
+        except TelegramError as error:
+            if isinstance(error, TimedOut) and attempt == 0:
+                continue
+            if isinstance(error, BadRequest) and "message to delete not found" in str(error).lower():
+                logger.info("Модерация | сообщение уже недоступно | чат=%s сообщение=%s",
+                            message.chat_id, message.message_id)
+                return True
+            logger.warning("Модерация | удаление не подтверждено | чат=%s сообщение=%s | %s",
+                           message.chat_id, message.message_id, error)
+            return False
+
+
 async def delete_and_kick(update: Update, context: ContextTypes.DEFAULT_TYPE, reason: str,
                           hard_ban: bool = False, red: bool = False):
     """hard_ban=True — butunlay bloklash (unban QILMAYMIZ, qayta kira olmaydi = QORA RO'YXAT).
@@ -790,6 +812,9 @@ async def delete_and_kick(update: Update, context: ContextTypes.DEFAULT_TYPE, re
     if not user:
         return
 
+    if msg:
+        await delete_violation_message(msg, reason)
+
     # Bot admin emas (yoki huquqi yetarli emas) — kik qila olmaymiz.
     # Buning o'rniga guruhga "meni admin qiling" chaqirig'ini yuboramiz.
     if not await bot_can_moderate(context, chat.id):
@@ -799,12 +824,6 @@ async def delete_and_kick(update: Update, context: ContextTypes.DEFAULT_TYPE, re
     display_name = md(user.first_name or "user")
     username     = f"@{user.username}" if user.username else "—"
     uid          = user.id
-
-    if msg:
-        try:
-            await msg.delete()
-        except Exception:
-            logger.exception("Qoidabuzar xabarini o'chirib bo'lmadi: chat=%s user=%s", chat.id, uid)
 
     try:
         await context.bot.ban_chat_member(chat.id, user.id)
@@ -909,20 +928,9 @@ async def warn_first_or_kick(update: Update, context: ContextTypes.DEFAULT_TYPE,
         await delete_and_kick(update, context, reason)
         return True
 
-    if not await bot_can_moderate(context, chat.id):
-        await send_recruit_message(context, chat.id)
-        return True
-
-    try:
-        await msg.delete()
-    except BadRequest as error:
-        if "message to delete not found" in str(error).lower():
-            logger.debug("Модерация | сообщение уже недоступно | чат=%s сообщение=%s", chat.id, msg.message_id)
-        else:
-            logger.warning("Модерация | удаление не выполнено | чат=%s сообщение=%s | %s", chat.id, msg.message_id, error)
-        return True
-    except Exception:
-        logger.exception("Birinchi qoidabuzarlik xabarini o'chirib bo'lmadi: chat=%s user=%s", chat.id, user.id)
+    if not await delete_violation_message(msg, reason):
+        if not await bot_can_moderate(context, chat.id):
+            await send_recruit_message(context, chat.id)
         return True
 
     if kick_on_repeat:
@@ -2283,4 +2291,5 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
 
