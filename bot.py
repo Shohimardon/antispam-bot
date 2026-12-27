@@ -36,16 +36,20 @@ from telegram import (
     Update,
 )
 from telegram.ext import (
-    AIORateLimiter,
     Application,
     ApplicationHandlerStop,
     CommandHandler,
+    ChatMemberHandler,
     ContextTypes,
     MessageHandler,
     filters,
 )
-from telegram.error import BadRequest, TelegramError, TimedOut
+from telegram.error import BadRequest, NetworkError, TelegramError, TimedOut
 from telegram.helpers import escape_markdown
+from turbo_runtime import (
+    Activity, AdaptiveProcessor, AdminCache, DeferredUpdates, KeyedLocks,
+    ModerationLimiter, Notices, StateWriter,
+)
 
 # ──────────────────────────────────────────────
 # Sozlamalar
@@ -73,8 +77,45 @@ ADMIN_IDS = {
     if value.strip().lstrip("-").isdigit()
 }
 
+# Trusted sources: only Telegram user objects, never display names or message text.
+# Defaults may be replaced using comma-separated environment variables.
+TRUSTED_BOT_USERNAMES = {
+    value.strip().lstrip("@").casefold()
+    for value in os.environ.get(
+        "TRUSTED_BOT_USERNAMES", "nasiba_abdullayeva_bot,Nasiba_AI_agent",
+    ).split(",")
+    if value.strip().lstrip("@")
+}
+TRUSTED_BOT_IDS = {
+    int(value.strip())
+    for value in os.environ.get("TRUSTED_BOT_IDS", "").split(",")
+    if value.strip().isdigit() and int(value.strip()) > 0
+}
+
 logging.basicConfig(format="%(asctime)s | %(levelname)s | %(message)s", level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+def env_int(name, default, minimum, maximum):
+    try:
+        return max(minimum, min(int(os.environ.get(name, default)), maximum))
+    except ValueError:
+        return default
+
+TURBO_WORKERS = env_int("TURBO_WORKERS", 32, 4, 64)
+NORMAL_WORKERS = min(env_int("NORMAL_WORKERS", 8, 1, 64), TURBO_WORKERS)
+ACTIVITY = Activity(
+    threshold=env_int("TURBO_THRESHOLD", 20, 5, 200),
+    window=env_int("TURBO_WINDOW", 5, 1, 60),
+    hold=env_int("TURBO_HOLD", 60, 10, 600),
+)
+ADMIN_CACHE = AdminCache()
+DEFERRED = DeferredUpdates()
+NOTICES = Notices(ACTIVITY)
+CHAT_STATE_LOCKS = KeyedLocks()
+RAID_LOCKS = KeyedLocks()
+_STATE_CACHE = {}
+_STATE_WRITER = None
+_STARTED_AT = time.monotonic()
 try:
     os.chmod(DATA_DIR, 0o700)
 except OSError as exc:
@@ -251,11 +292,15 @@ _init_database()
 
 def load_json(path, default):
     try:
+        key = _state_key(path)
+        if key in _STATE_CACHE:
+            return json.loads(_STATE_CACHE[key])
         with _DB_LOCK, sqlite3.connect(DB_FILE, timeout=15) as conn:
             row = conn.execute(
                 "SELECT value FROM state WHERE key = ?", (_state_key(path),),
             ).fetchone()
         if row:
+            _STATE_CACHE[key] = row[0]
             return json.loads(row[0])
 
         # Birinchi ishga tushishda eski JSON ma'lumotlarini yo'qotmaymiz.
@@ -269,21 +314,35 @@ def load_json(path, default):
         logger.exception("Holatni yuklash xatosi: %s", path)
     return default
 
-def save_json(path, data):
-    """Kichik atomar SQLite tranzaksiyasi; xato bo'lsa False qaytaradi."""
+def _write_state_batch(batch):
     try:
-        payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
         with _DB_LOCK, sqlite3.connect(DB_FILE, timeout=15) as conn:
-            conn.execute(
+            conn.executemany(
                 "INSERT INTO state(key, value, updated_at) VALUES(?, ?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value, "
                 "updated_at=excluded.updated_at",
-                (_state_key(path), payload, int(time.time())),
+                [(key, payload, int(time.time())) for key, payload in batch.items()],
             )
         return True
     except Exception:
-        logger.exception("Holatni saqlash xatosi: %s", path)
+        logger.exception("SQLite | запись состояния не выполнена")
         return False
+
+def save_json(path, data):
+    """Snapshot now; coalesce disk IO on the writer after startup."""
+    try:
+        key = _state_key(path)
+        payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        if _STATE_WRITER is not None:
+            _STATE_CACHE[key] = payload
+            _STATE_WRITER.put(key, payload)
+            return True
+        if _write_state_batch({key: payload}):
+            _STATE_CACHE[key] = payload
+            return True
+    except Exception:
+        logger.exception("Holatni saqlash xatosi: %s", path)
+    return False
 
 def load_keywords() -> set:
     saved = load_json(KEYWORDS_FILE, [])
@@ -512,11 +571,8 @@ def private_command_allowed(user_id: int) -> bool:
 async def is_admin_in_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     user_id = update.effective_user.id
     chat_id = update.effective_chat.id
-    try:
-        member = await context.bot.get_chat_member(chat_id, user_id)
-        return member.status in (ChatMember.ADMINISTRATOR, ChatMember.OWNER)
-    except Exception:
-        return False
+    members = await ADMIN_CACHE.get(context.bot, chat_id)
+    return members is not None and user_id in members
 
 KEYWORD_APOSTROPHES = str.maketrans("‘’ʻʼ`´", "'" * 6)
 
@@ -532,6 +588,31 @@ def contains_keyword(text: str) -> bool:
     return any(
         keyword and keyword in normalized
         for keyword in map(normalize_keyword, KEYWORDS)
+    )
+
+
+def is_trusted_bot_message(message) -> bool:
+    """Recognize direct, inline and forwarded messages from our known bots."""
+    if not message or getattr(message, "sender_chat", None):
+        return False
+
+    def trusted(user):
+        if not user or not getattr(user, "is_bot", False):
+            return False
+        username = (getattr(user, "username", None) or "").casefold()
+        return (
+            getattr(user, "id", None) in TRUSTED_BOT_IDS
+            or username in TRUSTED_BOT_USERNAMES
+        )
+
+    if trusted(getattr(message, "via_bot", None)):
+        return True
+    if trusted(getattr(message, "from_user", None)):
+        return True
+    origin = getattr(message, "forward_origin", None)
+    return (
+        getattr(origin, "type", None) == "user"
+        and trusted(getattr(origin, "sender_user", None))
     )
 
 
@@ -675,9 +756,11 @@ def is_arabic_or_chinese(text: str) -> bool:
 
 async def bot_can_moderate(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> bool:
     """Bot guruhda admin va ban/o'chirish huquqiga egami?"""
-    try:
-        me = await context.bot.get_chat_member(chat_id, context.bot.id)
-    except Exception:
+    members = await ADMIN_CACHE.get(context.bot, chat_id)
+    if members is None:
+        return False
+    me = members.get(context.bot.id)
+    if me is None:
         return False
     if me.status != ChatMember.ADMINISTRATOR:
         return False
@@ -736,8 +819,13 @@ async def replace_last_group_notice(bot, chat_id: int, new_message_id: int):
 
 async def send_rotating_action_notice(context: ContextTypes.DEFAULT_TYPE,
                                       chat_id: int, body: str):
+    NOTICES.put(context, chat_id, body)
+
+
+async def _send_rotating_action_notice(context: ContextTypes.DEFAULT_TYPE,
+                                       chat_id: int, body: str):
     """Faqat eng yangi amal natijasini qoldiradi; eskisini o'chiradi."""
-    if chat_id in locked_chats:
+    if chat_id in locked_chats or ACTIVITY.turbo(chat_id):
         return
 
     bot_username = context.bot.username
@@ -753,23 +841,8 @@ async def send_rotating_action_notice(context: ContextTypes.DEFAULT_TYPE,
 
     async with _notice_locks[chat_id]:
         now = time.time()
-        previous_id = LAST_ACTION_NOTICES.get(chat_id)
-        # Reyd/flood paytida yangi xabarlar bilan Telegram limitini urmaymiz:
-        # mavjud servis xabarini tahrirlaymiz.
-        if previous_id and now - notice_throttle.get(chat_id, 0) < 5:
-            try:
-                await context.bot.edit_message_text(
-                    chat_id=chat_id,
-                    message_id=previous_id,
-                    text=text,
-                    parse_mode="Markdown",
-                    reply_markup=keyboard,
-                )
-                notice_throttle[chat_id] = now
-                return
-            except Exception:
-                logger.warning("Servis xabarini tahrirlab bo'lmadi: chat=%s", chat_id)
-
+        if now - notice_throttle.get(chat_id, 0) < 10:
+            return
         notice = await context.bot.send_message(
             chat_id=chat_id,
             text=text,
@@ -783,7 +856,7 @@ async def send_rotating_action_notice(context: ContextTypes.DEFAULT_TYPE,
 async def delete_violation_message(message, reason: str) -> bool:
     for attempt in range(2):
         try:
-            if await message.delete():
+            if await message.delete(read_timeout=5, write_timeout=5, connect_timeout=5):
                 logger.info("Модерация | сообщение удалено | чат=%s сообщение=%s | %s",
                             message.chat_id, message.message_id, reason)
                 return True
@@ -791,7 +864,8 @@ async def delete_violation_message(message, reason: str) -> bool:
                            message.chat_id, message.message_id)
             return False
         except TelegramError as error:
-            if isinstance(error, TimedOut) and attempt == 0:
+            if isinstance(error, NetworkError) and not isinstance(error, BadRequest) and attempt == 0:
+                await asyncio.sleep(0.1)
                 continue
             if isinstance(error, BadRequest) and "message to delete not found" in str(error).lower():
                 logger.info("Модерация | сообщение уже недоступно | чат=%s сообщение=%s",
@@ -814,6 +888,7 @@ async def delete_and_kick(update: Update, context: ContextTypes.DEFAULT_TYPE, re
 
     if msg:
         await delete_violation_message(msg, reason)
+        await check_group_burst(update, context)
 
     # Bot admin emas (yoki huquqi yetarli emas) — kik qila olmaymiz.
     # Buning o'rniga guruhga "meni admin qiling" chaqirig'ini yuboramiz.
@@ -933,6 +1008,8 @@ async def warn_first_or_kick(update: Update, context: ContextTypes.DEFAULT_TYPE,
             await send_recruit_message(context, chat.id)
         return True
 
+    await check_group_burst(update, context)
+
     if kick_on_repeat:
         WARNED_USERS[warning_key] = now
         if len(WARNED_USERS) > MAX_WARNED_USERS:
@@ -970,6 +1047,8 @@ async def warn_sender_chat_or_ban(update: Update, context: ContextTypes.DEFAULT_
     except Exception:
         logger.exception("Sender-chat xabarini o'chirib bo'lmadi: chat=%s", chat.id)
         return True
+
+    await check_group_burst(update, context)
 
     warning_key = f"{chat.id}:sender:{sender_chat.id}"
     now = time.time()
@@ -1119,7 +1198,7 @@ async def handle_new_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception:
                 logger.warning("Mute qilolmadim (admin huquqi yo'qmi?): %s", member.id)
             await send_captcha(update, context, member.id, chat_id, name)
-        else:
+        elif not ACTIVITY.turbo(chat_id):
             text = (
                 f"👋 Xush kelibsiz, {md(name)}!\n\n"
                 f"Bu *TezWeb.uz* rasmiy muhokama guruhimiz.\n\n"
@@ -1135,6 +1214,11 @@ async def handle_new_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ──────────────────────────────────────────────
 
 async def lock_chat(context, chat_id: int, auto_unlock_seconds: int = 0):
+    async with CHAT_STATE_LOCKS.hold(chat_id):
+        return await _lock_chat(context, chat_id, auto_unlock_seconds)
+
+
+async def _lock_chat(context, chat_id: int, auto_unlock_seconds: int = 0):
     """Guruhni muzlatadi va aynan avvalgi ruxsatlarni saqlab qoladi."""
     if chat_id in locked_chats:
         return locked_chats[chat_id].get("generation")
@@ -1162,6 +1246,11 @@ async def lock_chat(context, chat_id: int, auto_unlock_seconds: int = 0):
 
 
 async def unlock_chat(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> bool:
+    async with CHAT_STATE_LOCKS.hold(chat_id):
+        return await _unlock_chat(context, chat_id)
+
+
+async def _unlock_chat(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> bool:
     """Guruhni ochadi va muzlatishdan oldingi ruxsatlarni tiklaydi."""
     try:
         state = locked_chats.get(chat_id, {})
@@ -1181,6 +1270,15 @@ async def unlock_chat(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> bool:
 
 
 async def trigger_raid_lock(
+    context: ContextTypes.DEFAULT_TYPE, chat_id: int, activity: int, *, message_raid: bool = False,
+):
+    async with RAID_LOCKS.hold(chat_id):
+        if chat_id in locked_chats:
+            return
+        return await _trigger_raid_lock(context, chat_id, activity, message_raid=message_raid)
+
+
+async def _trigger_raid_lock(
     context: ContextTypes.DEFAULT_TYPE, chat_id: int, activity: int, *, message_raid: bool = False,
 ):
     """Reyd aniqlandi → avto-muzlatish + adminlarga signal + avto-ochish."""
@@ -1323,25 +1421,15 @@ async def _should_skip(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bo
         return False
     if user.id in WHITELIST or user.id == 777000:
         return True
-    key = (chat.id, user.id)
-    now = time.monotonic()
-    cached = moderation_admin_cache.get(key)
-    if cached is not None and now < cached[0]:
-        return cached[1]
-    try:
-        member = await context.bot.get_chat_member(chat.id, user.id)
-    except Exception as error:
-        logger.warning("Проверка прав | чат=%s пользователь=%s | %s", chat.id, user.id, error)
+    members = await ADMIN_CACHE.get(context.bot, chat.id)
+    if members is None:
+        DEFERRED.defer(update)
         return True
-    is_admin = member.status in (ChatMember.ADMINISTRATOR, ChatMember.OWNER)
-    moderation_admin_cache[key] = (now + 15, is_admin)
-    moderation_admin_cache.move_to_end(key)
-    if len(moderation_admin_cache) > 8192:
-        moderation_admin_cache.popitem(last=False)
-    return is_admin
+    return user.id in members
 
 
 async def check_group_burst(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Count only confirmed rule violations; ordinary lessons are not raids."""
     chat = update.effective_chat
     msg = update.effective_message
     sender = msg.sender_chat or update.effective_user
@@ -1357,7 +1445,7 @@ async def check_group_burst(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     window.append((now, sender.id))
     if len(window) == 80 and len({sender_id for _, sender_id in window}) >= 12:
         window.clear()
-        await trigger_raid_lock(context, chat.id, 80, message_raid=True)
+        _spawn(trigger_raid_lock(context, chat.id, 80, message_raid=True))
 
 
 async def moderate_hard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
@@ -1421,8 +1509,6 @@ async def moderate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     content = msg.text or msg.caption or ""
     chat_id = update.effective_chat.id
     user = None if msg.sender_chat else update.effective_user
-    await check_group_burst(update, context)
-
     # Tashqi kanal nomidan kelgan postda from_user bo'lmaydi: kanalni kik qilib
     # bo'lmaydi, lekin havolali/taqiqlangan xabarning o'zini darhol o'chiramiz.
     if user is None:
@@ -1505,6 +1591,15 @@ async def handle_bot_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
     user = update.effective_user
     if not message or not user or message.sender_chat or user.id == context.bot.id:
         return
+    if is_trusted_bot_message(message):
+        # Keep blacklist/APK/bot-farm checks. Certificates may contain images,
+        # links and inline buttons, so do not pass them to ordinary media rules.
+        if not await moderate_hard(update, context):
+            logger.info(
+                "Модерация | доверенный бот, сообщение разрешено | чат=%s сообщение=%s",
+                update.effective_chat.id, message.message_id,
+            )
+        raise ApplicationHandlerStop
     if not (message.via_bot or user.is_bot):
         return
     if not await _should_skip(update, context):
@@ -1899,10 +1994,13 @@ async def cmd_bl(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     uid = target.id
     if uid not in BLACKLIST:
-        if not save_blacklist(BLACKLIST | {uid}):
-            await message.reply_text("Qora ro’yxat saqlanmadi. Qayta urinib ko’ring.")
-            return
         BLACKLIST.add(uid)
+        if not save_blacklist(BLACKLIST) or (
+                _STATE_WRITER is not None and not await _STATE_WRITER.flush()):
+            await message.reply_text("ЧС обновлён в памяти; сохранение на диск не подтверждено.")
+            return
+        if uid not in BLACKLIST:
+            return  # Another administrator removed this ID during the flush.
         logger.info("ЧС | добавление через /bl | чат=%s админ=%s пользователь=%s", message.chat_id, admin.id, uid)
 
     try:
@@ -2038,6 +2136,8 @@ async def send_promo(bot):
         "👇 Qo'shish uchun tugmani bosing:"
     )
     for chat_id in list(GROUPS):
+        if ACTIVITY.turbo(chat_id):
+            continue
         try:
             msg = await bot.send_message(
                 chat_id=chat_id, text=text,
@@ -2093,6 +2193,8 @@ async def send_daily_report(bot):
         [InlineKeyboardButton("📢 @tezweb_uz", url="https://t.me/tezweb_uz")],
     ])
     for chat_id in list(GROUPS):
+        if ACTIVITY.turbo(chat_id):
+            continue
         try:
             msg = await bot.send_message(chat_id=chat_id, text=text, parse_mode="Markdown", reply_markup=keyboard)
             await replace_last_group_notice(bot, chat_id, msg.message_id)
@@ -2187,6 +2289,79 @@ async def restore_persisted_locks(application: Application):
             _spawn(auto_unlock_chat(application, chat_id, generation, max(0, unlock_at - now)))
 
 
+async def start_runtime(application: Application):
+    global _STATE_WRITER
+    # Warm the only frequently reloaded state before accepting updates.
+    _STATE_CACHE.setdefault(_state_key(STATS_FILE), json.dumps(load_stats()))
+    _STATE_WRITER = StateWriter(_write_state_batch)
+    _STATE_WRITER.start()
+    NOTICES.start(_send_rotating_action_notice)
+    await restore_persisted_locks(application)
+
+
+async def stop_runtime(application: Application):
+    await NOTICES.close()
+    for task in list(_bg_tasks):
+        task.cancel()
+    if _bg_tasks:
+        await asyncio.gather(*list(_bg_tasks), return_exceptions=True)
+    if _STATE_WRITER:
+        await _STATE_WRITER.close()
+
+
+async def refresh_admin_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    change = update.my_chat_member or update.chat_member
+    admin_statuses = {ChatMember.ADMINISTRATOR, ChatMember.OWNER}
+    if update.my_chat_member or (
+            change and (change.old_chat_member.status in admin_statuses
+                        or change.new_chat_member.status in admin_statuses)):
+        ADMIN_CACHE.invalidate(update.effective_chat.id)
+
+
+async def drain_deferred(context: ContextTypes.DEFAULT_TYPE):
+    DEFERRED.drain(context.application.update_queue)
+
+
+async def runtime_heartbeat(context: ContextTypes.DEFAULT_TYPE):
+    app = context.application
+    processor = app.update_processor
+    now = time.monotonic()
+    previous = app.bot_data.get("last_heartbeat", now - 30)
+    lag = max(0, now - previous - 30)
+    app.bot_data["last_heartbeat"] = now
+    logger.info(
+        "Пульс | turbo=%s обработано=%s выполняется=%s очередь=%s повторы=%s uptime=%sс задержка=%.2fс",
+        ACTIVITY.turbo(), processor.completed, processor.running,
+        app.update_queue.qsize(), len(DEFERRED.pending), int(now - _STARTED_AT), lag,
+    )
+    if lag > 5:
+        logger.warning("Пульс | цикл событий задерживался на %.2fс", lag)
+
+
+async def cmd_turbo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user, chat = update.effective_user, update.effective_chat
+    if not user or not chat:
+        return
+    if not (is_super_admin(user.id) or (
+            chat.type in ("group", "supergroup") and await is_admin_in_chat(update, context))):
+        return
+    mode = context.args[0].lower() if context.args else None
+    if mode is not None:
+        if mode not in {"on", "off", "auto"}:
+            await update.effective_message.reply_text("/turbo [on|off|auto]")
+            return
+        ACTIVITY.set_mode(chat.id, mode)
+    processor = context.application.update_processor
+    limit = TURBO_WORKERS if ACTIVITY.turbo() else NORMAL_WORKERS
+    await update.effective_message.reply_text(
+        f"⚡ Турбо в этом чате: {'ВКЛ' if ACTIVITY.turbo(chat.id) else 'ВЫКЛ'}\n"
+        f"Обработчиков: {limit}; выполняется: {processor.running}\n"
+        f"Обработано после запуска: {processor.completed}\n"
+        f"Отложенных проверок прав: {len(DEFERRED.pending)}\n"
+        f"Режим on/off действует 10 минут; auto — автоматический."
+    )
+
+
 async def job_send_promo(context: ContextTypes.DEFAULT_TYPE):
     await send_promo(context.bot)
 
@@ -2214,19 +2389,24 @@ async def handle_error(update: object, context: ContextTypes.DEFAULT_TYPE):
 # Ishga tushirish
 # ──────────────────────────────────────────────
 
-def main() -> None:
-    if not BOT_TOKEN:
-        print("BOT_TOKEN ni Railway Variables ga kiriting")
-        return
-
+def build_application():
     app = (
         Application.builder()
         .token(BOT_TOKEN)
-        .rate_limiter(AIORateLimiter())
-        .post_init(restore_persisted_locks)
+        .concurrent_updates(AdaptiveProcessor(ACTIVITY, NORMAL_WORKERS, TURBO_WORKERS))
+        .rate_limiter(ModerationLimiter())
+        .connection_pool_size(TURBO_WORKERS + 16)
+        .connect_timeout(5)
+        .read_timeout(5)
+        .write_timeout(10)
+        .pool_timeout(5)
+        .get_updates_read_timeout(35)
+        .post_init(start_runtime)
+        .post_stop(stop_runtime)
         .build()
     )
     app.add_error_handler(handle_error)
+    app.add_handler(ChatMemberHandler(refresh_admin_status, ChatMemberHandler.ANY_CHAT_MEMBER), group=-3)
     app.add_handler(MessageHandler(filters.ChatType.GROUPS, handle_bot_message), group=-2)
 
 
@@ -2251,6 +2431,7 @@ def main() -> None:
     app.add_handler(CommandHandler("listgroups", cmd_listgroups))
     app.add_handler(CommandHandler("lock",       cmd_lock))
     app.add_handler(CommandHandler("unlock",     cmd_unlock))
+    app.add_handler(CommandHandler("turbo",      cmd_turbo))
 
     # Yangi a'zo
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, handle_new_member))
@@ -2281,14 +2462,27 @@ def main() -> None:
                  time=dt.time(18, 0, 0),   # 23:00 Toshkent
                  days=(6,))                # 6 = Yakshanba
     jq.run_repeating(cleanup_runtime_state, interval=600, first=600)
+    jq.run_repeating(drain_deferred, interval=0.25, first=0.25)
+    jq.run_repeating(runtime_heartbeat, interval=30, first=30)
+
+    return app
+
+
+def main() -> None:
+    if not BOT_TOKEN:
+        print("BOT_TOKEN ni Railway Variables ga kiriting")
+        return
+    app = build_application()
 
     logger.info("✅ TezWeb Antispam Bot ishga tushdi!")
     app.run_polling(
-        allowed_updates=["message", "edited_message", "callback_query"],
+        allowed_updates=["message", "edited_message", "callback_query", "chat_member", "my_chat_member"],
         drop_pending_updates=False,
+        timeout=30,
     )
 
 
 if __name__ == "__main__":
     main()
+
 
