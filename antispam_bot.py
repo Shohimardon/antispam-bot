@@ -56,6 +56,7 @@ from turbo_runtime import (
 # ──────────────────────────────────────────────
 
 BOT_TOKEN  = os.environ.get("BOT_TOKEN", "")
+BUILD_ID = "turbo-2026-12-28.1"
 DATA_DIR   = Path(os.environ.get("RAILWAY_VOLUME_MOUNT_PATH", "./data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_FILE = DATA_DIR / "bot_state.sqlite3"
@@ -1407,6 +1408,31 @@ async def handle_captcha_callback(update: Update, context: ContextTypes.DEFAULT_
 # Xabarlarni tekshirish (umumiy pipeline)
 # ──────────────────────────────────────────────
 
+def log_message_skip(update, reason):
+    message = update.effective_message
+    if not message or not message_has_link(message, message.text or message.caption or ""):
+        return
+    user = update.effective_user
+    logger.info(
+        "Модерация | пропуск | чат=%s сообщение=%s пользователь=%s канал=%s | %s",
+        update.effective_chat.id, message.message_id, user.id if user else None,
+        message.sender_chat.id if message.sender_chat else None, reason,
+    )
+
+
+async def trace_link_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.effective_message
+    if not message or not message_has_link(message, message.text or message.caption or ""):
+        return
+    logger.info(
+        "Получено | чат=%s сообщение=%s пользователь=%s канал=%s ссылка=True links=%s фото=%s версия=%s",
+        update.effective_chat.id, message.message_id,
+        update.effective_user.id if update.effective_user else None,
+        message.sender_chat.id if message.sender_chat else None,
+        SETTINGS.get("block_links"), bool(message.photo), BUILD_ID,
+    )
+
+
 async def _should_skip(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     chat = update.effective_chat
     if chat is None or chat.type == "private":
@@ -1415,17 +1441,23 @@ async def _should_skip(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bo
     if msg is None:
         return True
     if msg.sender_chat:
+        log_message_skip(update, "sender_chat: сообщение отправлено от имени чата")
         return True
     user = update.effective_user
     if not user:
         return False
     if user.id in WHITELIST or user.id == 777000:
+        log_message_skip(update, "белый список" if user.id in WHITELIST else "служебный отправитель Telegram")
         return True
     members = await ADMIN_CACHE.get(context.bot, chat.id)
     if members is None:
         DEFERRED.defer(update)
+        log_message_skip(update, "проверка прав отложена")
         return True
-    return user.id in members
+    if user.id in members:
+        log_message_skip(update, "администратор или владелец группы")
+        return True
+    return False
 
 
 async def check_group_burst(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1584,6 +1616,8 @@ async def moderate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
         await delete_and_kick(update, context, "Taqiqlangan so'z aniqlandi")
         return True
 
+    if message_has_link(msg, content):
+        log_message_skip(update, "правила разрешили сообщение: проверьте настройки фильтров")
     return False
 
 async def handle_bot_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2362,6 +2396,73 @@ async def cmd_turbo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+def describe_message_policy(message, members):
+    """Explain current link/media policy without mutating state or taking action."""
+    user = message.from_user
+    uid = user.id if user else None
+    content = message.text or message.caption or ""
+    link = message_has_link(message, content)
+    trusted = is_trusted_bot_message(message)
+    hard_checks_apply = trusted or not (message.via_bot or (user and user.is_bot))
+    if message.sender_chat:
+        decision = "Исключение sender_chat: текущая версия пропускает сообщения от имени чата."
+    elif uid == 777000:
+        decision = "Исключение: служебный отправитель Telegram."
+    elif hard_checks_apply and (uid in BLACKLIST or is_bot_promo_spam(content) or is_apk(message)):
+        decision = "Есть жёсткое нарушение; сообщение должно удаляться."
+    elif trusted:
+        decision = "Исключение: сообщение от разрешённого собственного бота или пересылка от него."
+    elif uid in WHITELIST:
+        decision = "Исключение: отправитель в белом списке."
+    elif members is None:
+        decision = "Проверить права отправителя сейчас не удалось."
+    elif uid in members:
+        decision = "Исключение: отправитель — администратор или владелец группы."
+    elif user and (message.via_bot or user.is_bot):
+        decision = "Сообщение через постороннего бота должно удаляться."
+    elif (link and SETTINGS.get("block_links")) or is_advertisement_message(message, content):
+        decision = "По текущим данным сообщение должно удаляться. Нужен журнал получения/удаления этого ID."
+    elif (message.photo and SETTINGS.get("block_photos")) or (
+            (message.video or message.video_note or message.animation) and SETTINGS.get("block_videos")) or (
+            message.document and SETTINGS.get("block_files")):
+        decision = "Этот тип медиа запрещён; сообщение должно удаляться."
+    elif link:
+        decision = "Ссылка обнаружена, но фильтр ссылок выключен."
+    else:
+        decision = "Ссылка в тексте/подписи/кнопках не обнаружена; изображение на текст не распознаётся."
+    me = members.get(message.get_bot().id) if members is not None else None
+    can_delete = "неизвестно" if me is None else (
+        "да" if getattr(me, "can_delete_messages", False) else "нет")
+    return (
+        f"Версия: {BUILD_ID}\n"
+        f"Чат: {message.chat_id}; сообщение: {message.message_id}\n"
+        f"Отправитель: {uid}; канал: {message.sender_chat.id if message.sender_chat else 'нет'}\n"
+        f"Ссылка: {'да' if link else 'нет'}; фильтр ссылок: {'ВКЛ' if SETTINGS.get('block_links') else 'ВЫКЛ'}\n"
+        f"Фото: {'да' if message.photo else 'нет'}; фильтр фото: {'ВКЛ' if SETTINGS.get('block_photos') else 'ВЫКЛ'}\n"
+        f"Белый список: {'да' if uid in WHITELIST else 'нет'}; собственный бот: {'да' if trusted else 'нет'}\n"
+        f"Право бота удалять сообщения: {can_delete}\n\n{decision}\n"
+        "Это проверка текущих настроек; настройки и права на момент публикации могли отличаться."
+    )
+
+
+async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message, user, chat = update.effective_message, update.effective_user, update.effective_chat
+    if not message or not user or not chat or chat.type not in ("group", "supergroup"):
+        return
+    if message.sender_chat or not (
+            is_super_admin(user.id) or await is_admin_in_chat(update, context)):
+        return
+    target = message.reply_to_message
+    if not target:
+        await message.reply_text("Ответьте командой /check на сообщение, которое бот пропустил.")
+        return
+    if target.chat_id != chat.id:
+        return
+    ADMIN_CACHE.invalidate(chat.id)
+    members = await ADMIN_CACHE.get(context.bot, chat.id)
+    await message.reply_text(describe_message_policy(target, members), parse_mode=None)
+
+
 async def job_send_promo(context: ContextTypes.DEFAULT_TYPE):
     await send_promo(context.bot)
 
@@ -2406,6 +2507,7 @@ def build_application():
         .build()
     )
     app.add_error_handler(handle_error)
+    app.add_handler(MessageHandler(filters.ChatType.GROUPS, trace_link_message), group=-4)
     app.add_handler(ChatMemberHandler(refresh_admin_status, ChatMemberHandler.ANY_CHAT_MEMBER), group=-3)
     app.add_handler(MessageHandler(filters.ChatType.GROUPS, handle_bot_message), group=-2)
 
@@ -2432,6 +2534,7 @@ def build_application():
     app.add_handler(CommandHandler("lock",       cmd_lock))
     app.add_handler(CommandHandler("unlock",     cmd_unlock))
     app.add_handler(CommandHandler("turbo",      cmd_turbo))
+    app.add_handler(CommandHandler("check",      cmd_check))
 
     # Yangi a'zo
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, handle_new_member))
@@ -2474,7 +2577,7 @@ def main() -> None:
         return
     app = build_application()
 
-    logger.info("✅ TezWeb Antispam Bot ishga tushdi!")
+    logger.info("✅ TezWeb Antispam Bot ishga tushdi! | версия=%s", BUILD_ID)
     app.run_polling(
         allowed_updates=["message", "edited_message", "callback_query", "chat_member", "my_chat_member"],
         drop_pending_updates=False,
